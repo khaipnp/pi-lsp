@@ -1,0 +1,27 @@
+{
+  "name": "pi-lsp",
+  "version": "0.1.0",
+  "description": "Pi extension: language-server diagnostics after edit/write, with an LSP status in the footer",
+  "keywords": [
+    "pi-package"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/khaipnp/pi-lsp.git"
+  },
+  "type": "module",
+  "files": [
+    "extensions",
+    "README.md",
+    "LICENSE"
+  ],
+  "pi": {
+    "extensions": [
+      "./extensions/lsp.ts"
+    ]
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*"
+  }
+}
