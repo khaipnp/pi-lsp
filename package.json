@@ -1,6 +1,6 @@
 {
   "name": "pi-lsp",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Pi extension: language-server diagnostics after edit/write, with an LSP status in the footer",
   "keywords": [
     "pi-package"

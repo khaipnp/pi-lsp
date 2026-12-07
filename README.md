@@ -29,12 +29,45 @@ Started lazily, one per (server, project root), only if the binary is found in `
 | go         | `gopls`                               | go |
 | svelte     | `svelteserver --stdio`                | svelte |
 
-Override, add or disable servers in `~/.pi/agent/lsp.json`:
+### Missing servers
+
+When the agent edits a file whose server isn't installed, a heads-up appears above the editor (the agent keeps working):
+
+```
+● LSP for svelte isn't installed (svelteserver). Install it?
+  1 Yes   2 No   0 Dismiss
+```
+
+Press the key while the editor is empty:
+
+- `1` runs the install command (below), then checks the file right away.
+- `2` skips it for this session.
+- `0` never asks again for that server (adds it to `dismissedInstall` in `~/.pi/agent/lsp.json`).
+
+If an installed server fails to start (e.g. the project has no `typescript`), a warning shows the reason once.
+
+| Name       | Install command |
+|------------|-----------------|
+| typescript | `npm install -g typescript-language-server` |
+| python     | `npm install -g pyright` |
+| rust       | `rustup component add rust-analyzer` |
+| go         | `go install golang.org/x/tools/gopls@latest` |
+| svelte     | `npm install -g svelte-language-server` |
+
+### Configuration
+
+Override, add or disable servers in `~/.pi/agent/lsp.json` (`install` is optional and enables the heads-up):
 
 ```json
 {
-  "python": { "command": ["basedpyright-langserver", "--stdio"], "extensions": [".py"], "roots": ["pyproject.toml"] },
-  "go": false
+  "python": {
+    "command": ["basedpyright-langserver", "--stdio"],
+    "extensions": [".py"],
+    "roots": ["pyproject.toml"],
+    "install": ["pip", "install", "basedpyright"]
+  },
+  "go": false,
+  "dismissedInstall": ["svelte"]
 }
 ```
 
@@ -50,5 +83,5 @@ pi install git:github.com/khaipnp/pi-lsp
 Pin a release for a stable install:
 
 ```bash
-pi install git:github.com/khaipnp/pi-lsp@v0.1.0
+pi install git:github.com/khaipnp/pi-lsp@v0.2.0
 ```

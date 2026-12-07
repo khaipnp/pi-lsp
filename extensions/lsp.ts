@@ -7,16 +7,25 @@
  * Override or add servers in <agent dir>/lsp.json, e.g.
  *   { "python": { "command": ["basedpyright-langserver", "--stdio"], "extensions": [".py"], "roots": ["pyproject.toml"] },
  *     "go": false }
+ * When a server is missing, a heads-up above the editor offers to install it
+ * (1 yes, 2 no for this session, 0 dismiss forever: saved as "dismissedInstall" in lsp.json).
  */
 
 import { type ChildProcess, spawn } from "node:child_process";
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { basename, delimiter, dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 
-type ServerConfig = { command: string[]; extensions: string[]; roots: string[]; initializationOptions?: unknown };
+type ServerConfig = {
+	command: string[];
+	extensions: string[];
+	roots: string[];
+	/** argv that installs the server globally; enables the install heads-up. */
+	install?: string[];
+	initializationOptions?: unknown;
+};
 type Diagnostic = {
 	range: { start: { line: number; character: number } };
 	severity?: number;
@@ -29,21 +38,41 @@ const START_TIMEOUT_MS = 15_000; // server boot + initialize (first edit only)
 const DIAGNOSTICS_TIMEOUT_MS = 3_000; // wait for publishDiagnostics after a change
 const QUIET_MS = 300; // servers may publish several times; take the last one in a burst
 const MAX_REPORTED = 20;
+const INSTALL_WIDGET_KEY = "lsp-install";
+const INSTALL_TIMEOUT_MS = 5 * 60_000;
+const CONFIG_PATH = join(getAgentDir(), "lsp.json");
 
 const DEFAULT_SERVERS: Record<string, ServerConfig> = {
 	typescript: {
 		command: ["typescript-language-server", "--stdio"],
 		extensions: [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"],
 		roots: ["tsconfig.json", "jsconfig.json", "package.json"],
+		install: ["npm", "install", "-g", "typescript-language-server"],
 	},
 	python: {
 		command: ["pyright-langserver", "--stdio"],
 		extensions: [".py", ".pyi"],
 		roots: ["pyproject.toml", "pyrightconfig.json", "setup.py", "requirements.txt"],
+		install: ["npm", "install", "-g", "pyright"],
 	},
-	rust: { command: ["rust-analyzer"], extensions: [".rs"], roots: ["Cargo.toml"] },
-	go: { command: ["gopls"], extensions: [".go"], roots: ["go.mod"] },
-	svelte: { command: ["svelteserver", "--stdio"], extensions: [".svelte"], roots: ["package.json"] },
+	rust: {
+		command: ["rust-analyzer"],
+		extensions: [".rs"],
+		roots: ["Cargo.toml"],
+		install: ["rustup", "component", "add", "rust-analyzer"],
+	},
+	go: {
+		command: ["gopls"],
+		extensions: [".go"],
+		roots: ["go.mod"],
+		install: ["go", "install", "golang.org/x/tools/gopls@latest"],
+	},
+	svelte: {
+		command: ["svelteserver", "--stdio"],
+		extensions: [".svelte"],
+		roots: ["package.json"],
+		install: ["npm", "install", "-g", "svelte-language-server"],
+	},
 };
 
 const LANGUAGE_IDS: Record<string, string> = {
@@ -62,20 +91,33 @@ const LANGUAGE_IDS: Record<string, string> = {
 	".svelte": "svelte",
 };
 
-function loadServers(): Record<string, ServerConfig> {
+/** Raw lsp.json; undefined if missing, throws if invalid. */
+function readConfigFile(): Record<string, any> | undefined {
+	return existsSync(CONFIG_PATH) ? JSON.parse(readFileSync(CONFIG_PATH, "utf8")) : undefined;
+}
+
+function loadConfig() {
 	const servers: Record<string, ServerConfig> = { ...DEFAULT_SERVERS };
-	const path = join(getAgentDir(), "lsp.json");
-	if (!existsSync(path)) return servers;
+	const dismissed = new Set<string>();
 	try {
-		const user = JSON.parse(readFileSync(path, "utf8")) as Record<string, ServerConfig | false>;
+		const { dismissedInstall, ...user } = readConfigFile() ?? {};
+		if (Array.isArray(dismissedInstall)) for (const n of dismissedInstall) dismissed.add(String(n));
 		for (const [name, cfg] of Object.entries(user)) {
 			if (cfg === false) delete servers[name];
 			else if (Array.isArray(cfg?.command) && Array.isArray(cfg.extensions)) servers[name] = { roots: [], ...cfg };
 		}
 	} catch (err) {
-		console.error(`[pi-lsp] ignoring invalid ${path}: ${err}`);
+		console.error(`[pi-lsp] ignoring invalid ${CONFIG_PATH}: ${err}`);
 	}
-	return servers;
+	return { servers, dismissed };
+}
+
+/** Adds `name` to lsp.json's dismissedInstall, keeping the rest of the file. */
+function saveDismissed(name: string) {
+	const cfg = readConfigFile() ?? {};
+	const list: string[] = Array.isArray(cfg.dismissedInstall) ? cfg.dismissedInstall : [];
+	if (!list.includes(name)) list.push(name);
+	writeFileSync(CONFIG_PATH, `${JSON.stringify({ ...cfg, dismissedInstall: list }, null, 2)}\n`);
 }
 
 const isFile = (p: string) => {
@@ -136,6 +178,8 @@ function within<T>(p: Promise<T>, ms: number, signal?: AbortSignal): Promise<T |
 
 class LspClient {
 	state: "starting" | "ready" | "failed" = "starting";
+	/** Why the server failed (unset when stopped normally). */
+	error?: string;
 	readonly diagnostics = new Map<string, Diagnostic[]>();
 	readonly ready: Promise<void>;
 	private readonly proc: ChildProcess;
@@ -242,6 +286,7 @@ class LspClient {
 	private fail(err: Error) {
 		if (this.state === "failed") return;
 		this.state = "failed";
+		this.error = err.message;
 		for (const p of this.pending.values()) p.reject(err);
 		this.pending.clear();
 		this.onChange();
@@ -318,12 +363,87 @@ function formatDiagnostics(name: string, shown: string, errors: Diagnostic[]): s
 }
 
 export default function (pi: ExtensionAPI) {
-	const servers = loadServers();
+	const { servers, dismissed } = loadConfig();
 	const clients = new Map<string, LspClient>(); // key: `${name}\0${root}`
 	let current: ExtensionContext | undefined;
+	let unsubInput: (() => void) | undefined;
+
+	// Install heads-up: one suggestion shown at a time; each server asked at most once per session.
+	type Suggestion = { name: string; bin: string; install: string[]; file: string; cwd: string };
+	const queue: Suggestion[] = [];
+	const asked = new Set<string>();
+	const failureNoticed = new Set<LspClient>();
+
+	const showHeadsUp = () => {
+		if (!current) return;
+		const s = queue[0];
+		if (!s) {
+			current.ui.setWidget(INSTALL_WIDGET_KEY, undefined);
+			return;
+		}
+		const t = current.ui.theme;
+		current.ui.setWidget(INSTALL_WIDGET_KEY, [
+			`${t.fg("accent", "●")} LSP for ${t.bold(s.name)} isn't installed (${s.bin}). Install it?`,
+			t.fg("dim", `  ${t.fg("accent", "1")} Yes   ${t.fg("accent", "2")} No   ${t.fg("accent", "0")} Dismiss`),
+		]);
+	};
+
+	const suggestInstall = (s: Suggestion) => {
+		if (current?.mode !== "tui" || asked.has(s.name) || dismissed.has(s.name)) return;
+		asked.add(s.name);
+		queue.push(s);
+		if (queue.length === 1) showHeadsUp();
+	};
+
+	const install = async (s: Suggestion, ctx: ExtensionContext) => {
+		ctx.ui.notify(`Installing ${s.name} LSP: ${s.install.join(" ")}`, "info");
+		const r = await pi.exec(s.install[0], s.install.slice(1), { timeout: INSTALL_TIMEOUT_MS }).catch((err: Error) => ({
+			code: 1,
+			stderr: err.message,
+			stdout: "",
+		}));
+		if (r.code !== 0) {
+			const why = (r.stderr || r.stdout).trim().split("\n").slice(-3).join("\n");
+			ctx.ui.notify(`Installing ${s.name} LSP failed (exit ${r.code}):\n${why}`, "error");
+			return;
+		}
+		const client = clientFor(s.file, s.cwd);
+		if (!client) {
+			ctx.ui.notify(`Installed ${s.name} LSP, but ${s.bin} is not on PATH`, "warning");
+			return;
+		}
+		ctx.ui.notify(`Installed ${s.name} LSP`, "info");
+		await client.diagnose(s.file).catch(() => {}); // fills the footer error count
+		updateStatus();
+	};
+
+	/** 1/2/0 answer the heads-up, but only while the editor is empty so typing is unaffected. */
+	const onKey = (data: string) => {
+		const s = queue[0];
+		const ctx = current;
+		if (!s || !ctx || (data !== "1" && data !== "2" && data !== "0") || ctx.ui.getEditorText() !== "") return;
+		queue.shift();
+		showHeadsUp();
+		if (data === "1") void install(s, ctx);
+		else if (data === "0") {
+			dismissed.add(s.name);
+			try {
+				saveDismissed(s.name);
+			} catch (err) {
+				ctx.ui.notify(`Could not save ${CONFIG_PATH}: ${err}`, "error");
+			}
+		}
+		return { consume: true };
+	};
 
 	const updateStatus = () => {
 		if (!current) return;
+		for (const c of clients.values()) {
+			if (c.error && !failureNoticed.has(c)) {
+				failureNoticed.add(c);
+				current.ui.notify(`LSP ${c.name} failed to start: ${c.error}`, "warning");
+			}
+		}
 		const byName = new Map<string, { starting: boolean; failed: boolean; errors: number }>();
 		for (const c of clients.values()) {
 			const s = byName.get(c.name) ?? { starting: false, failed: false, errors: 0 };
@@ -348,7 +468,10 @@ export default function (pi: ExtensionAPI) {
 		let client = clients.get(key);
 		if (!client) {
 			const bin = findExecutable(config.command[0], root);
-			if (!bin) return undefined; // not installed: stay silent
+			if (!bin) {
+				if (config.install) suggestInstall({ name, bin: config.command[0], install: config.install, file, cwd });
+				return undefined;
+			}
 			client = new LspClient(name, root, bin, config, updateStatus);
 			clients.set(key, client);
 			updateStatus();
@@ -358,6 +481,8 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("session_start", (_e, ctx) => {
 		current = ctx;
+		unsubInput?.();
+		unsubInput = ctx.mode === "tui" ? ctx.ui.onTerminalInput(onKey) : undefined;
 	});
 
 	pi.on("tool_result", async (event, ctx) => {
@@ -383,6 +508,10 @@ export default function (pi: ExtensionAPI) {
 	pi.on("session_shutdown", async () => {
 		const all = [...clients.values()];
 		clients.clear();
+		queue.length = 0;
+		unsubInput?.();
+		unsubInput = undefined;
+		current?.ui.setWidget(INSTALL_WIDGET_KEY, undefined);
 		current?.ui.setStatus(STATUS_KEY, undefined);
 		current = undefined;
 		await Promise.all(all.map((c) => c.stop()));
