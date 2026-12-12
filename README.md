@@ -79,7 +79,8 @@ Slow checkers (e.g. rust-analyzer's `cargo check`) may not finish within that wi
 ## Development
 
 ```bash
-npm test   # node --test; needs @earendil-works/pi-coding-agent resolvable (e.g. node_modules symlinked to the global install)
+npm test   # node --test; needs @earendil-works/pi-coding-agent resolvable:
+           # symlink node_modules to the global install, or `npm install --no-save @earendil-works/pi-coding-agent` (as CI does)
 ```
 
 ## Install
