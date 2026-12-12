@@ -1,0 +1,17 @@
+name: test
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      # Pi provides this package at runtime (peerDependency); install it only for the test run.
+      - run: npm install --no-save --no-package-lock @earendil-works/pi-coding-agent
+      - run: npm test
