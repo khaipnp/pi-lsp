@@ -23,7 +23,7 @@ Started lazily, one per (server, project root), only if the binary is found in `
 
 | Name       | Command                               | Files |
 |------------|---------------------------------------|-------|
-| typescript | `typescript-language-server --stdio`  | ts, tsx, js, jsx, mjs, cjs, mts, cts (needs `typescript` ≤ 6 in the project) |
+| typescript | `typescript-language-server --stdio`, or `tsc --lsp --stdio` with TypeScript 7 | ts, tsx, js, jsx, mjs, cjs, mts, cts |
 | python     | `pyright-langserver --stdio`          | py, pyi |
 | rust       | `rust-analyzer`                       | rs |
 | go         | `gopls`                               | go |
@@ -54,6 +54,8 @@ If an installed server fails to start (e.g. the project has no `typescript`), a 
 | go         | `go install golang.org/x/tools/gopls@latest` |
 | svelte     | `npm install -g svelte-language-server` |
 
+TypeScript 7 (native) ships no `tsserver.js`, so `typescript-language-server` can't run on it. When the `tsc` found from the project root (local `node_modules/.bin` first, then `PATH`) belongs to TypeScript 7+, its built-in `tsc --lsp --stdio` is used instead; older versions keep `typescript-language-server`. A `typescript` entry in `lsp.json` turns this off. Servers using LSP 3.17 pull diagnostics (`textDocument/diagnostic`), like TypeScript 7's, are supported.
+
 ### Configuration
 
 Override, add or disable servers in `~/.pi/agent/lsp.json` (`install` is optional and enables the heads-up):
@@ -73,6 +75,12 @@ Override, add or disable servers in `~/.pi/agent/lsp.json` (`install` is optiona
 
 Waits up to 15 s for a server to start (first edit only) and 3 s for diagnostics after each change; Esc cancels the wait.
 Slow checkers (e.g. rust-analyzer's `cargo check`) may not finish within that window.
+
+## Development
+
+```bash
+npm test   # node --test; needs @earendil-works/pi-coding-agent resolvable (e.g. node_modules symlinked to the global install)
+```
 
 ## Install
 

@@ -12,7 +12,7 @@
  */
 
 import { type ChildProcess, spawn } from "node:child_process";
-import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { basename, delimiter, dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -150,6 +150,28 @@ function findExecutable(cmd: string, root: string): string | undefined {
 	return undefined;
 }
 
+/** Major version of the `typescript` package owning the `tsc` found from `root`, if any. */
+function typescriptMajor(root: string): number | undefined {
+	const tsc = findExecutable("tsc", root);
+	if (!tsc) return undefined;
+	try {
+		// <pkg>/bin/tsc, usually reached through a node_modules/.bin or Homebrew symlink.
+		const pkg = join(dirname(dirname(realpathSync(tsc))), "package.json");
+		const { name, version } = JSON.parse(readFileSync(pkg, "utf8"));
+		return name === "typescript" ? Number.parseInt(version, 10) || undefined : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * TypeScript 7 (native) ships no tsserver.js, so typescript-language-server can't run on it;
+ * it has its own server instead. Pick by the TypeScript that `tsc` resolves to from `root`.
+ */
+export function typescriptCommand(root: string, fallback: string[]): string[] {
+	return (typescriptMajor(root) ?? 0) >= 7 ? ["tsc", "--lsp", "--stdio"] : fallback;
+}
+
 /** Resolves to the value, or undefined on timeout/abort. */
 function within<T>(p: Promise<T>, ms: number, signal?: AbortSignal): Promise<T | undefined> {
 	return new Promise((res, rej) => {
@@ -176,7 +198,7 @@ function within<T>(p: Promise<T>, ms: number, signal?: AbortSignal): Promise<T |
 	});
 }
 
-class LspClient {
+export class LspClient {
 	state: "starting" | "ready" | "failed" = "starting";
 	/** Why the server failed (unset when stopped normally). */
 	error?: string;
@@ -188,6 +210,8 @@ class LspClient {
 	private readonly listeners = new Map<string, Set<() => void>>();
 	private readonly versions = new Map<string, number>();
 	private buf = Buffer.alloc(0);
+	/** Server uses LSP 3.17 pull diagnostics (e.g. TypeScript 7's `tsc --lsp`) instead of publishDiagnostics. */
+	private pull = false;
 	readonly name: string;
 	private readonly onChange: () => void;
 
@@ -208,11 +232,12 @@ class LspClient {
 			workspaceFolders: [{ uri: rootUri, name: basename(root) }],
 			initializationOptions: config.initializationOptions,
 			capabilities: {
-				textDocument: { synchronization: { didSave: true }, publishDiagnostics: {} },
+				textDocument: { synchronization: { didSave: true }, publishDiagnostics: {}, diagnostic: {} },
 				workspace: { configuration: true, workspaceFolders: true },
 			},
 		}).then(
-			() => {
+			(result) => {
+				this.pull = !!(result as { capabilities?: { diagnosticProvider?: unknown } })?.capabilities?.diagnosticProvider;
 				this.notify("initialized", {});
 				this.state = "ready";
 				this.onChange();
@@ -233,7 +258,7 @@ class LspClient {
 		const text = readFileSync(file, "utf8");
 		const version = (this.versions.get(uri) ?? 0) + 1;
 		this.versions.set(uri, version);
-		const settled = this.nextDiagnostics(uri, signal);
+		const settled = this.pull ? undefined : this.nextDiagnostics(uri, signal);
 		if (version === 1) {
 			const languageId = LANGUAGE_IDS[extname(file).toLowerCase()] ?? this.name;
 			this.notify("textDocument/didOpen", { textDocument: { uri, languageId, version, text } });
@@ -241,7 +266,18 @@ class LspClient {
 			this.notify("textDocument/didChange", { textDocument: { uri, version }, contentChanges: [{ text }] });
 		}
 		this.notify("textDocument/didSave", { textDocument: { uri } });
-		await settled;
+		if (this.pull) {
+			const report = (await within(
+				this.request("textDocument/diagnostic", { textDocument: { uri } }),
+				DIAGNOSTICS_TIMEOUT_MS,
+				signal,
+			).catch(() => undefined)) as { kind?: string; items?: Diagnostic[] } | undefined;
+			// "unchanged" keeps the previous result; a timeout/abort returns what we had.
+			if (report?.kind === "full") {
+				this.diagnostics.set(uri, report.items ?? []);
+				this.onChange();
+			}
+		} else await settled;
 		return this.diagnostics.get(uri) ?? [];
 	}
 
@@ -462,8 +498,11 @@ export default function (pi: ExtensionAPI) {
 		const ext = extname(file).toLowerCase();
 		const entry = Object.entries(servers).find(([, s]) => s.extensions.includes(ext));
 		if (!entry) return undefined;
-		const [name, config] = entry;
-		const root = findRoot(dirname(file), config.roots, cwd);
+		const [name, base] = entry;
+		const root = findRoot(dirname(file), base.roots, cwd);
+		// Only the built-in typescript entry auto-switches; an lsp.json override is used as-is.
+		const config =
+			base === DEFAULT_SERVERS.typescript ? { ...base, command: typescriptCommand(root, base.command) } : base;
 		const key = `${name}\0${root}`;
 		let client = clients.get(key);
 		if (!client) {
